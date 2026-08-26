@@ -12,11 +12,6 @@ use Icinga\File\Storage\StorageInterface;
 use Icinga\File\Storage\TemporaryLocalFileStorage;
 use ipl\Html\HtmlString;
 use LogicException;
-use React\ChildProcess\Process;
-use React\EventLoop\Loop;
-use React\EventLoop\TimerInterface;
-use React\Promise;
-use React\Promise\PromiseInterface;
 use Throwable;
 use WebSocket\Client;
 use WebSocket\Configuration;
@@ -243,170 +238,166 @@ JS;
         return $this;
     }
 
-    /**
-     * Generate a PDF raw string asynchronously.
-     *
-     * @return PromiseInterface
-     */
-    public function asyncToPdf(): PromiseInterface
+    public function toPdf(): string
     {
-        $deferred = new Promise\Deferred();
-        Loop::futureTick(function () use ($deferred) {
-            switch (true) {
-                case $this->remote !== null:
-                    try {
-                        $result = $this->jsonVersion($this->remote[0], $this->remote[1]);
-                        if (is_array($result)) {
-                            $parts = explode('/', $result['webSocketDebuggerUrl']);
-                            $pdf = $this->printToPDF(
-                                join(':', $this->remote),
-                                end($parts),
-                                ! $this->document->isEmpty() ? $this->document->getPrintParameters() : []
-                            );
-                            break;
-                        }
-                    } catch (Exception $e) {
-                        if ($this->binary == null) {
-                            $deferred->reject($e);
-                            return;
-                        }
-
-                        Logger::warning(
-                            'Failed to connect to remote chrome: %s:%d (%s)',
-                            $this->remote[0],
-                            $this->remote[1],
-                            $e
+        switch (true) {
+            case $this->remote !== null:
+                try {
+                    $result = $this->jsonVersion($this->remote[0], $this->remote[1]);
+                    if (is_array($result)) {
+                        $parts = explode('/', $result['webSocketDebuggerUrl']);
+                        $pdf = $this->printToPDF(
+                            join(':', $this->remote),
+                            end($parts),
+                            ! $this->document->isEmpty() ? $this->document->getPrintParameters() : []
                         );
+                        break;
                     }
-
-                    // Reject the promise if we didn't get the expected output from the /json/version endpoint.
+                } catch (Exception $e) {
                     if ($this->binary === null) {
-                        $deferred->reject(
-                            new Exception('Failed to determine remote chrome version via the /json/version endpoint.')
-                        );
-                        return;
+                        throw $e;
                     }
 
-                // Fallback to the local binary if a remote chrome is unavailable
-                case $this->binary !== null:
-                    $browserHome = $this->getFileStorage()->resolvePath('HOME');
-                    $commandLine = join(' ', [
-                        escapeshellarg($this->getBinary()),
-                        static::renderArgumentList([
-                            '--bwsi',
-                            '--headless',
-                            '--disable-gpu',
-                            '--no-sandbox',
-                            '--no-first-run',
-                            '--disable-dev-shm-usage',
-                            '--remote-debugging-port=0',
-                            '--homedir=' => $browserHome,
-                            '--user-data-dir=' => $browserHome
-                        ])
-                    ]);
+                    Logger::warning(
+                        'Failed to connect to remote chrome: %s:%d (%s)',
+                        $this->remote[0],
+                        $this->remote[1],
+                        $e
+                    );
+                }
 
-                    if (Platform::isLinux()) {
-                        Logger::debug('Starting browser process: HOME=%s exec %s', $browserHome, $commandLine);
-                        $chrome = new Process('exec ' . $commandLine, null, ['HOME' => $browserHome]);
-                    } else {
-                        Logger::debug('Starting browser process: %s', $commandLine);
-                        $chrome = new Process($commandLine);
-                    }
+                // Fail if we didn't get the expected output from the /json/version endpoint and there is no local binary
+                if ($this->binary === null) {
+                    throw new Exception('Failed to determine remote chrome version via the /json/version endpoint.');
+                }
 
-                    $killer = Loop::addTimer(10, function (TimerInterface $timer) use ($chrome, $deferred) {
-                        $this->terminateProcess($chrome, 6); // SIGABRT
+            // Fallback to the local binary if a remote chrome is unavailable
+            case $this->binary !== null:
+                $descriptors = [
+                    0 => ['pipe', 'r'],  // stdin
+                    1 => ['pipe', 'w'],  // stdout
+                    2 => ['pipe', 'w'],  // stderr
+                ];
 
-                        Logger::error(
-                            'Browser timed out after %d seconds without the expected output',
-                            $timer->getInterval()
-                        );
+                $browserHome = $this->getFileStorage()->resolvePath('HOME');
+                $commandLine = join(' ', [
+                    escapeshellarg($this->getBinary()),
+                    static::renderArgumentList([
+                        '--bwsi',
+                        '--headless',
+                        '--disable-gpu',
+                        '--no-sandbox',
+                        '--no-first-run',
+                        '--disable-dev-shm-usage',
+                        '--remote-debugging-port=0',
+                        '--homedir='       => $browserHome,
+                        '--user-data-dir=' => $browserHome
+                    ])
+                ]);
 
-                        $deferred->reject(
-                            new Exception(
+                $env = null;
+                if (Platform::isLinux()) {
+                    Logger::debug('Starting browser process: HOME=%s exec %s', $browserHome, $commandLine);
+                    $env = array_merge($_ENV, ['HOME' => $browserHome]);
+                    $commandLine = 'exec ' . $commandLine;
+                } else {
+                    Logger::debug('Starting browser process: %s', $commandLine);
+                }
+
+                $process = proc_open($commandLine, $descriptors, $pipes, null, $env);
+
+                if (! is_resource($process)) {
+                    throw new Exception('Could not start browser process.');
+                }
+
+                // Non-blocking mode
+                stream_set_blocking($pipes[2], false);
+
+                $timeoutSeconds = 10;
+                $startTime = time();
+                $pdf = null;
+
+                try {
+                    while (true) {
+                        $status = proc_get_status($process);
+
+                        // Timeout handling
+                        if ((time() - $startTime) > $timeoutSeconds) {
+                            proc_terminate($process, 6); // SIGABRT
+                            Logger::error(
+                                'Browser timed out after %d seconds without the expected output',
+                                $timeoutSeconds
+                            );
+
+                            throw new Exception(
                                 'Received empty response or none at all from browser.'
                                 . ' Please check the logs for further details.'
-                            )
-                        );
-                    });
+                            );
+                        }
 
-                    $chrome->start();
+                        $chunkSize = 8192;
+                        $streamWaitTime = 200000;
+                        $idleTime = 100000;
+                        $read = [$pipes[2]];
+                        $write = null;
+                        $except = null;
 
-                    $chrome->stderr->on('data', function ($chunk) use ($chrome, $deferred, $killer) {
-                        Logger::debug('Caught browser output: %s', $chunk);
+                        if (stream_select($read, $write, $except, 0, $streamWaitTime)) {
+                            $chunk = fread($pipes[2], $chunkSize);
+                            if ($chunk !== false && $chunk !== '') {
+                                Logger::debug('Caught browser output: %s', $chunk);
+                                if (preg_match(self::DEBUG_ADDR_PATTERN, trim($chunk), $matches)) {
+                                    try {
+                                        $pdf = $this->printToPDF(
+                                            $matches[1],
+                                            $matches[2],
+                                            ! $this->document->isEmpty()
+                                                ? $this->document->getPrintParameters()
+                                                : []
+                                        );
+                                    } catch (Exception $e) {
+                                        Logger::error('Failed to print PDF. An error occurred: %s', $e->getMessage());
+                                    }
 
-                        if (preg_match(self::DEBUG_ADDR_PATTERN, trim($chunk), $matches)) {
-                            Loop::cancelTimer($killer);
+                                    proc_terminate($process);
 
-                            try {
-                                $pdf = $this->printToPDF(
-                                    $matches[1],
-                                    $matches[2],
-                                    ! $this->document->isEmpty() ? $this->document->getPrintParameters() : []
-                                );
-                            } catch (Exception $e) {
-                                Logger::error('Failed to print PDF. An error occurred: %s', $e);
-                            }
+                                    if (! empty($pdf)) {
+                                        break;
+                                    }
 
-                            $this->terminateProcess($chrome);
-
-                            if (! empty($pdf)) {
-                                $deferred->resolve($pdf);
-                            } else {
-                                $deferred->reject(
-                                    new Exception(
+                                    throw new Exception(
                                         'Received empty response or none at all from browser.'
                                         . ' Please check the logs for further details.'
-                                    )
-                                );
+                                    );
+                                }
                             }
                         }
-                    });
 
-                    $chrome->on('exit', function ($exitCode, $signal) use ($killer) {
-                        Loop::cancelTimer($killer);
+                        if (! $status['running']) {
+                            break;
+                        }
 
-                        Logger::debug('Browser terminated by signal %d and exited with code %d', $signal, $exitCode);
+                        usleep($idleTime);
+                    }
+                } finally {
+                    foreach ($pipes as $pipe) {
+                        fclose($pipe);
+                    }
 
-                        // Browser is either timed out (after 10s) and the promise should have already been rejected,
-                        // or it is terminated using its terminate() method, in which case the promise is also already
-                        // resolved/rejected. So, we don't need to resolve/reject the promise here.
-                    });
+                    proc_close($process);
+                }
 
-                    return;
-            }
+                break;
+        }
 
-            if (! empty($pdf)) {
-                $deferred->resolve($pdf);
-            } else {
-                $deferred->reject(
-                    new Exception(
-                        'Received empty response or none at all from browser.'
-                        . ' Please check the logs for further details.'
-                    )
-                );
-            }
-        });
-
-        return $deferred->promise();
-    }
-
-    /**
-     * Export to PDF
-     *
-     * @return string
-     * @throws Exception
-     */
-    public function toPdf()
-    {
-        $pdf = '';
-
-        $this->asyncToPdf()->then(function (string $newPdf) use (&$pdf) {
-            $pdf = $newPdf;
-        });
-
-        Loop::run();
-
-        return $pdf;
+        if (! empty($pdf)) {
+            return $pdf;
+        } else {
+            throw new Exception(
+                'Received empty response or none at all from browser.'
+                . ' Please check the logs for further details.',
+            );
+        }
     }
 
     /**
@@ -688,26 +679,6 @@ JS;
         } while ($wait);
 
         return $params;
-    }
-
-    /**
-     * Terminate a process and close pipes inherited by subprocesses
-     *
-     * Chrome spawns sub-processes that inherit open pipes. Close them before termination
-     * so the event loop is not kept alive by inherited file descriptors.
-     *
-     * @param Process $process The process to terminate
-     * @param ?int $signal The signal passed to Process::terminate()
-     *
-     * @return void
-     */
-    private function terminateProcess(Process $process, ?int $signal = null): void
-    {
-        foreach ($process->pipes as $pipe) {
-            $pipe->close();
-        }
-
-        $process->terminate($signal);
     }
 
     /**
