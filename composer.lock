@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "ce0ec210892f75b11d89b07e862339b3",
+    "content-hash": "45931b69a700bb651503c42534d4dad5",
     "packages": [
         {
             "name": "karriere/pdf-merge",
@@ -779,5 +779,8 @@
         "php": ">=8.2"
     },
     "platform-dev": {},
-    "plugin-api-version": "2.9.0"
+    "platform-overrides": {
+        "php": "8.2"
+    },
+    "plugin-api-version": "2.11.0"
 }
