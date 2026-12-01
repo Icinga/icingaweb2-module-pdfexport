@@ -266,7 +266,8 @@ JS;
                     );
                 }
 
-                // Fail if we didn't get the expected output from the /json/version endpoint and there is no local binary
+                // Fail if we didn't get the expected output from the /json/version
+                // endpoint and there is no local binary
                 if ($this->binary === null) {
                     throw new Exception('Failed to determine remote chrome version via the /json/version endpoint.');
                 }
